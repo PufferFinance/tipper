@@ -52,6 +52,9 @@ struct Config {
     rpc_url: Option<String>,
     #[serde(default = "default_interval")]
     interval_secs: u64,
+    /// How long to wait for a top-up to be mined before giving up on it until the next pass.
+    #[serde(default = "default_receipt_timeout")]
+    receipt_timeout_secs: u64,
     /// Upper bound on one top-up, in ETH. A typo in a target must not drain the funder.
     max_topup: Option<f64>,
     accounts: Vec<Account>,
@@ -59,6 +62,10 @@ struct Config {
 
 fn default_interval() -> u64 {
     600
+}
+
+fn default_receipt_timeout() -> u64 {
+    120
 }
 
 #[derive(Deserialize)]
@@ -114,7 +121,9 @@ async fn main() -> Result<()> {
         None if args.dry_run => PrivateKeySigner::random(),
         None => bail!("no funder key: set FUNDER_KEY or --funder-key-file (or use --dry-run to only read balances)"),
     };
-    let funder = key.is_some().then(|| signer.address());
+    let sender = signer.address();
+    let funder = key.is_some().then_some(sender);
+    let receipt_timeout = Duration::from_secs(config.receipt_timeout_secs);
     let provider = ProviderBuilder::new()
         .wallet(EthereumWallet::from(signer))
         .connect(&rpc_url)
@@ -138,7 +147,7 @@ async fn main() -> Result<()> {
             }
         }
         for account in &config.accounts {
-            if let Err(e) = top_up(&provider, account, max_topup, args.dry_run).await {
+            if let Err(e) = top_up(&provider, sender, account, max_topup, receipt_timeout, args.dry_run).await {
                 counter!("tipper_topup_failures_total", "account" => account.name.clone()).increment(1);
                 error!(account = account.name, error = %e, "top-up failed");
             }
@@ -150,7 +159,14 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn top_up(provider: &impl Provider, account: &Account, max_topup: Option<U256>, dry_run: bool) -> Result<()> {
+async fn top_up(
+    provider: &impl Provider,
+    sender: Address,
+    account: &Account,
+    max_topup: Option<U256>,
+    receipt_timeout: Duration,
+    dry_run: bool,
+) -> Result<()> {
     let target = eth(account.target)?;
     let balance = provider.get_balance(account.address).await.context("reading the balance")?;
     gauge!("tipper_balance_ether", "account" => account.name.clone()).set(ether_f64(balance));
@@ -169,11 +185,19 @@ async fn top_up(provider: &impl Provider, account: &Account, max_topup: Option<U
         info!(account = account.name, balance = %format_ether(balance), send = %format_ether(amount), "would top up (dry run)");
         return Ok(());
     }
-    let tx = TransactionRequest::default().with_to(account.address).with_value(amount);
+    // The nonce is the funder's confirmed count, read each time and never cached: a top-up that
+    // is still unmined after `receipt_timeout` is then replaced or re-sent at the same nonce on a
+    // later pass, instead of new ones queueing behind it, and a rejected send leaves no gap.
+    let nonce = provider.get_transaction_count(sender).latest().await.context("reading the funder nonce")?;
+    let tx = TransactionRequest::default().with_to(account.address).with_value(amount).with_nonce(nonce);
     let pending = provider.send_transaction(tx).await.context("sending")?;
     let hash = *pending.tx_hash();
-    info!(account = account.name, balance = %format_ether(balance), send = %format_ether(amount), tx = %hash, "topping up");
-    let receipt = pending.get_receipt().await.context("waiting for the receipt")?;
+    info!(account = account.name, balance = %format_ether(balance), send = %format_ether(amount), tx = %hash, nonce, "topping up");
+    let receipt = pending
+        .with_timeout(Some(receipt_timeout))
+        .get_receipt()
+        .await
+        .with_context(|| format!("waiting for the receipt of {hash} (nonce {nonce})"))?;
     if receipt.status() {
         counter!("tipper_topups_total", "account" => account.name.clone()).increment(1);
         // A gauge that only grows: counters are integers and ETH is not.
@@ -206,6 +230,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.interval_secs, 600);
+        assert_eq!(config.receipt_timeout_secs, 120);
         assert!(config.max_topup.is_none());
         assert!(eth(-1.0).is_err());
     }

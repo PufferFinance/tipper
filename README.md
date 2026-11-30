@@ -56,3 +56,6 @@ Prometheus on `--metrics-addr` (default `0.0.0.0:9090`, also `METRICS_ADDR`), at
 - `max_topup` bounds every single transfer, so a wrong target cannot drain the funder.
 - Use a dedicated funder account holding only what the accounts need, never an owner key.
 - A failed top-up is logged and the next account is tried; the loop never stops on an error.
+- Every top-up uses the funder's confirmed nonce, so a transaction that is not mined within
+  `receipt_timeout_secs` (default 120) is replaced or re-sent on a later pass rather than queued
+  behind. The funder key must not be used by anything else at the same time.

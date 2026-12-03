@@ -1,5 +1,6 @@
-# tipper: every `interval_secs`, each account below its `target` is topped up to it from the
-# funder key (FUNDER_KEY in the environment, never in this file). Amounts in ETH.
+# tipper: every `interval_secs`, each account whose balance is below its `threshold` is topped up
+# to its `target` from the funder key (FUNDER_KEY in the environment, never in this file).
+# Amounts in ETH; `threshold` must be below `target`.
 rpc_url: https://ethereum-sepolia-rpc.publicnode.com   # or RPC_URL in the environment
 interval_secs: 600
 # An upper bound on a single top-up, so a typo in a target cannot drain the funder.
@@ -7,10 +8,13 @@ max_topup: 2
 accounts:
   - name: batcher
     address: "0x0000000000000000000000000000000000000001"
+    threshold: 0.5
     target: 1
   - name: proposer
     address: "0x0000000000000000000000000000000000000002"
+    threshold: 0.5
     target: 1
   - name: relayer
     address: "0x0000000000000000000000000000000000000003"
+    threshold: 0.2
     target: 0.5

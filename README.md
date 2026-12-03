@@ -1,8 +1,8 @@
 # tipper
 
 Tops up a list of accounts to a target balance from one funder key. Every `interval_secs` it
-reads each account's balance and sends the difference when it is below `target`. That is all it
-does.
+reads each account's balance and, when it is below `threshold`, sends what is missing to reach
+`target`. That is all it does.
 
 ## Configuration
 
@@ -15,8 +15,12 @@ max_topup: 2            # ETH; a single top-up never sends more than this
 accounts:
   - name: batcher
     address: "0x…"
-    target: 1           # ETH; topped up to this when below
+    threshold: 0.5      # ETH; a top-up starts only below this
+    target: 1           # ETH; and brings the balance back to this
 ```
+
+`threshold` must be below `target`. The gap is what the account can spend between two top-ups:
+with the values above it drains from 1 to 0.5 untouched, then gets one 0.5 ETH transfer.
 
 The funder's private key comes from `FUNDER_KEY`, or from a file named by `--funder-key-file` (`FUNDER_KEY_FILE`) for stacks that deliver secrets as files; never from the config.
 

@@ -1,7 +1,7 @@
 //! tipper: tops up a list of accounts to a target balance from one funder key.
 //!
-//! Every `interval_secs` it reads each account's balance and, when it is below `target`, sends
-//! the difference from the funder. One YAML file lists the accounts; the funder key comes from
+//! Every `interval_secs` it reads each account's balance and, when it is below `threshold`, sends
+//! what is missing to reach `target` from the funder. One YAML file lists the accounts; the funder key comes from
 //! the environment only.
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -72,8 +72,22 @@ fn default_receipt_timeout() -> u64 {
 struct Account {
     name: String,
     address: Address,
-    /// Target balance in ETH; the account is topped up to it when below.
+    /// In ETH: a top-up starts only once the balance is below this. Keeping it under `target`
+    /// lets the account spend for a while, instead of being refilled by dust on every pass.
+    threshold: f64,
+    /// In ETH: the balance a top-up brings the account back to.
     target: f64,
+}
+
+impl Account {
+    /// `(threshold, target)` in wei.
+    fn bounds(&self) -> Result<(U256, U256)> {
+        let (threshold, target) = (eth(self.threshold)?, eth(self.target)?);
+        if threshold >= target {
+            bail!("threshold {} must be below target {}", self.threshold, self.target);
+        }
+        Ok((threshold, target))
+    }
 }
 
 /// For gauges only: ETH as a float, fine for a dashboard, never for arithmetic.
@@ -104,6 +118,9 @@ async fn main() -> Result<()> {
     .context("parsing the config")?;
     if config.accounts.is_empty() {
         bail!("no accounts in the config");
+    }
+    for account in &config.accounts {
+        account.bounds().with_context(|| format!("account {}", account.name))?;
     }
     let rpc_url = args.rpc_url.or(config.rpc_url).context("rpc_url: set it in the config or RPC_URL")?;
     let max_topup = config.max_topup.map(eth).transpose()?;
@@ -167,11 +184,11 @@ async fn top_up(
     receipt_timeout: Duration,
     dry_run: bool,
 ) -> Result<()> {
-    let target = eth(account.target)?;
+    let (threshold, target) = account.bounds()?;
     let balance = provider.get_balance(account.address).await.context("reading the balance")?;
     gauge!("tipper_balance_ether", "account" => account.name.clone()).set(ether_f64(balance));
-    if balance >= target {
-        info!(account = account.name, balance = %format_ether(balance), target = account.target, "ok");
+    if balance >= threshold {
+        info!(account = account.name, balance = %format_ether(balance), threshold = account.threshold, "ok");
         return Ok(());
     }
     let mut amount = target - balance;
@@ -218,7 +235,7 @@ mod tests {
         let config: Config = serde_yaml_ng::from_str(include_str!("../config.example.yaml")).unwrap();
         assert_eq!(config.interval_secs, 600);
         assert_eq!(config.accounts.len(), 3);
-        assert_eq!(eth(config.accounts[2].target).unwrap(), parse_ether("0.5").unwrap());
+        assert_eq!(config.accounts[2].bounds().unwrap(), (parse_ether("0.2").unwrap(), parse_ether("0.5").unwrap()));
         assert_eq!(eth(config.max_topup.unwrap()).unwrap(), parse_ether("2").unwrap());
         assert_eq!(ether_f64(parse_ether("1.25").unwrap()), 1.25);
     }
@@ -226,12 +243,16 @@ mod tests {
     #[test]
     fn missing_interval_defaults_and_bad_amounts_fail() {
         let config: Config = serde_yaml_ng::from_str(
-            "accounts:\n  - {name: a, address: \"0x0000000000000000000000000000000000000001\", target: 1}\n",
+            "accounts:\n  - {name: a, address: \"0x0000000000000000000000000000000000000001\", threshold: 0.5, target: 1}\n",
         )
         .unwrap();
         assert_eq!(config.interval_secs, 600);
         assert_eq!(config.receipt_timeout_secs, 120);
         assert!(config.max_topup.is_none());
         assert!(eth(-1.0).is_err());
+        let mut account = config.accounts.into_iter().next().unwrap();
+        assert!(account.bounds().is_ok());
+        account.threshold = 1.0;
+        assert!(account.bounds().is_err(), "a threshold equal to the target would top up dust");
     }
 }
